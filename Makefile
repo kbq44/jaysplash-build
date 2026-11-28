@@ -13,7 +13,7 @@ build/$(APP_NAME).dylib: src/Splash.m
 		-fobjc-arc -fblocks \
 		-O2 -Wall \
 		-dynamiclib \
-		-framework UIKit -framework Foundation \
+		-framework UIKit -framework Foundation -framework AVFoundation \
 		-Wl,-install_name,@executable_path/$(APP_NAME).dylib \
 		-o $@ $<
 	codesign --force --sign - $@
