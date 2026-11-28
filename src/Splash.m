@@ -2,12 +2,16 @@
 //  JaySplash.dylib
 //  1) 启动时随机显示一张全屏背景图，右上角“跳过”，2 秒自动淡出
 //  2) 记住 JIE 悬浮面板里开关的状态（关闭后下次启动保持关闭）
+//  3) 循环播放背景音乐，并在面板里加一个“背景音乐”开关按钮
 //
-//  图片来自 App 主 bundle 根目录的 splash1.jpg ... splash4.jpg
+//  资源（放在 App 主 bundle 根目录）：
+//    splash1.jpg ... splash4.jpg   启动图
+//    bgm.m4a                       背景音乐
 //
 
 #import <UIKit/UIKit.h>
 #import <Foundation/Foundation.h>
+#import <AVFoundation/AVFoundation.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <string.h>
@@ -77,9 +81,7 @@ static BOOL gSplashShown = NO;
                                                      repeats:NO];
 }
 
-- (void)jaySkip {
-    [self jayDismiss];
-}
+- (void)jaySkip { [self jayDismiss]; }
 
 - (void)jayDismiss {
     if (self.closing) return;
@@ -92,9 +94,7 @@ static BOOL gSplashShown = NO;
     [UIView animateWithDuration:0.25
                           delay:0.0
                         options:UIViewAnimationOptionCurveEaseInOut
-                     animations:^{
-                         w.alpha = 0.0;
-                     }
+                     animations:^{ w.alpha = 0.0; }
                      completion:^(BOOL finished) {
                          w.hidden = YES;
                          [w resignKeyWindow];
@@ -134,6 +134,51 @@ static void jay_launchObserver(CFNotificationCenterRef center,
     jay_showSplash();
 }
 
+#pragma mark - 背景音乐
+
+static AVAudioPlayer *gBgmPlayer = nil;
+static NSString *const kJayBgmKey = @"jay.bgm.on";
+
+static BOOL jay_bgmState(void) {
+    id v = [[NSUserDefaults standardUserDefaults] objectForKey:kJayBgmKey];
+    return v ? [v boolValue] : YES;   // 默认开
+}
+
+static void jay_bgmSetState(BOOL on) {
+    [[NSUserDefaults standardUserDefaults] setBool:on forKey:kJayBgmKey];
+}
+
+static void jay_bgmStart(void) {
+    if (gBgmPlayer) {
+        if (!gBgmPlayer.isPlaying) [gBgmPlayer play];
+        return;
+    }
+    NSString *path = [[NSBundle mainBundle] pathForResource:@"bgm" ofType:@"m4a"];
+    if (!path) path = [[NSBundle mainBundle] pathForResource:@"bgm" ofType:@"mp3"];
+    if (!path) return;
+
+    NSError *err = nil;
+    AVAudioSession *session = [AVAudioSession sharedInstance];
+    [session setCategory:AVAudioSessionCategoryAmbient error:NULL];
+    [session setActive:YES error:NULL];
+
+    gBgmPlayer = [[AVAudioPlayer alloc] initWithContentsOfURL:[NSURL fileURLWithPath:path] error:&err];
+    if (!gBgmPlayer) return;
+    gBgmPlayer.numberOfLoops = -1;
+    gBgmPlayer.volume = 0.45;
+    [gBgmPlayer prepareToPlay];
+    [gBgmPlayer play];
+}
+
+static void jay_bgmStop(void) {
+    if (gBgmPlayer) [gBgmPlayer pause];
+}
+
+static void jay_bgmApply(BOOL on) {
+    if (on) jay_bgmStart();
+    else jay_bgmStop();
+}
+
 #pragma mark - 面板开关记忆
 
 static NSMutableDictionary<NSString *, NSValue *> *gOrigIMPs = nil;
@@ -146,12 +191,16 @@ static NSString *jay_defaultsKey(NSString *key) {
 
 static BOOL jay_savedState(NSString *key) {
     id v = [[NSUserDefaults standardUserDefaults] objectForKey:jay_defaultsKey(key)];
-    return v ? [v boolValue] : YES;  // 默认视为“开”，和面板初始状态一致
+    return v ? [v boolValue] : YES;
 }
 
 static void jay_storeState(NSString *key, BOOL on) {
     [[NSUserDefaults standardUserDefaults] setBool:on forKey:jay_defaultsKey(key)];
 }
+
+static void jay_walkViews(UIView *view, void (^block)(UIView *));
+
+static void jay_updateBgmButton(void);
 
 static void jay_callOriginal(id self, SEL _cmd, NSString *key) {
     NSValue *v = gOrigIMPs[key];
@@ -162,6 +211,7 @@ static void jay_callOriginal(id self, SEL _cmd, NSString *key) {
     if (!gRestoring) {
         jay_storeState(key, !jay_savedState(key));
     }
+    jay_updateBgmButton();
 }
 
 static void jay_doToggle(id self, SEL _cmd)     { jay_callOriginal(self, _cmd, @"doToggle"); }
@@ -207,7 +257,6 @@ static void jay_walkViews(UIView *view, void (^block)(UIView *)) {
 }
 
 static void jay_restoreOnce(void) {
-    // 浮球显示（doFloatToggle）不自动还原，避免把入口藏起来后没法再打开
     NSArray<NSString *> *keys = @[@"doToggle", @"doSnowToggle"];
     NSMutableSet<NSString *> *pending = [NSMutableSet set];
     for (NSString *k in keys) {
@@ -219,8 +268,6 @@ static void jay_restoreOnce(void) {
     if (!app) return;
 
     NSMutableArray<UIControl *> *targets = [NSMutableArray array];
-    NSMutableArray<NSString *> *targetKeys = [NSMutableArray array];
-
     gRestoring = YES;
     for (UIWindow *w in app.windows) {
         if (w == gSplashWindow) continue;
@@ -234,19 +281,133 @@ static void jay_restoreOnce(void) {
                                             forControlEvent:UIControlEventTouchUpInside];
                     if ([acts containsObject:k]) {
                         [targets addObject:control];
-                        [targetKeys addObject:k];
                     }
                 }
             }
         });
     }
-    for (NSUInteger i = 0; i < targets.count; i++) {
-        [targets[i] sendActionsForControlEvents:UIControlEventTouchUpInside];
+    for (UIControl *c in targets) {
+        [c sendActionsForControlEvents:UIControlEventTouchUpInside];
     }
     gRestoring = NO;
 }
 
+#pragma mark - 面板里的“背景音乐”按钮
+
+@interface JayBgmHandler : NSObject
++ (instancetype)shared;
+- (void)tap;
+@end
+
+static void jay_toggleBgm(void);
+
+@implementation JayBgmHandler
++ (instancetype)shared {
+    static JayBgmHandler *handler = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ handler = [[JayBgmHandler alloc] init]; });
+    return handler;
+}
+- (void)tap { jay_toggleBgm(); }
+@end
+
+static void jay_styleBgmButton(UIButton *btn) {
+    BOOL on = jay_bgmState();
+    [btn setTitle:(on ? @"背景音乐：开" : @"背景音乐：关") forState:UIControlStateNormal];
+    btn.alpha = on ? 1.0 : 0.55;
+}
+
+static void jay_toggleBgm(void) {
+    BOOL on = !jay_bgmState();
+    jay_bgmSetState(on);
+    jay_bgmApply(on);
+    jay_updateBgmButton();
+}
+
+static void jay_updateBgmButton(void) {
+    UIApplication *app = [UIApplication sharedApplication];
+    if (!app) return;
+    for (UIWindow *w in app.windows) {
+        if (w == gSplashWindow) continue;
+        UIButton *btn = (UIButton *)[w viewWithTag:19120];
+        if (btn) jay_styleBgmButton(btn);
+    }
+}
+
+static void jay_installBgmButton(void) {
+    UIApplication *app = [UIApplication sharedApplication];
+    if (!app) return;
+
+    for (UIWindow *w in app.windows) {
+        if (w == gSplashWindow) continue;
+        if ([w viewWithTag:19120]) {
+            jay_updateBgmButton();
+            return;
+        }
+    }
+
+    __block UIControl *ref = nil;
+    __block UIControl *ref2 = nil;
+
+    for (UIWindow *w in app.windows) {
+        if (w == gSplashWindow) continue;
+        jay_walkViews(w, ^(UIView *v) {
+            if (![v isKindOfClass:[UIControl class]]) return;
+            UIControl *c = (UIControl *)v;
+            for (id t in c.allTargets) {
+                NSArray *acts = [c actionsForTarget:t forControlEvent:UIControlEventTouchUpInside];
+                if (acts && ([acts containsObject:@"doToggle"] || [acts containsObject:@"doSnowToggle"])) {
+                    if (!ref) ref = c;
+                    else if (c != ref && !ref2) ref2 = c;
+                }
+            }
+        });
+    }
+    if (!ref || !ref.superview) return;
+
+    UIView *panel = ref.superview;
+    CGRect f1 = [ref convertRect:ref.bounds toView:panel];
+    if (CGRectIsEmpty(f1)) f1 = ref.frame;
+    CGRect f2 = CGRectNull;
+    if (ref2 && ref2.superview == panel) {
+        f2 = [ref2 convertRect:ref2.bounds toView:panel];
+    } else if (ref2) {
+        f2 = [ref2 convertRect:ref2.bounds toView:panel];
+    }
+
+    CGFloat bottom = CGRectGetMaxY(f1);
+    CGFloat minX = CGRectGetMinX(f1);
+    CGFloat width = CGRectGetWidth(f1);
+    if (!CGRectIsNull(f2)) {
+        bottom = MAX(bottom, CGRectGetMaxY(f2));
+        minX = MIN(minX, CGRectGetMinX(f2));
+        width = MAX(width, CGRectGetWidth(f2));
+    }
+    if (width < 90.0) width = 90.0;
+
+    UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
+    btn.tag = 19120;
+    btn.frame = CGRectMake(minX, bottom + 10.0, width, 36.0);
+    btn.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+    btn.backgroundColor = [UIColor colorWithWhite:0.15 alpha:0.85];
+    btn.layer.cornerRadius = 18.0;
+    btn.layer.masksToBounds = YES;
+    btn.layer.borderWidth = 0.5;
+    btn.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.25].CGColor;
+    [btn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    [btn addTarget:[JayBgmHandler shared] action:@selector(tap) forControlEvents:UIControlEventTouchUpInside];
+    jay_styleBgmButton(btn);
+    [panel addSubview:btn];
+}
+
 #pragma mark - 入口
+
+static void jay_didBecomeActive(void) {
+    if (jay_bgmState()) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ jay_bgmStart(); });
+    }
+}
 
 __attribute__((constructor))
 static void jay_init(void) {
@@ -257,13 +418,19 @@ static void jay_init(void) {
                                     NULL,
                                     CFNotificationSuspensionBehaviorDeliverImmediately);
 
-    // 启动图兜底：万一没收到通知
+    [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification
+                                                      object:nil
+                                                       queue:[NSOperationQueue mainQueue]
+                                                  usingBlock:^(NSNotification *note) {
+        jay_didBecomeActive();
+    }];
+
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         jay_showSplash();
+        jay_bgmApply(jay_bgmState());
     });
 
-    // 面板由 L20.dylib 在类里动态创建，多试几次保证 hook 到
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.10 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ jay_installHooks(); });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.00 * NSEC_PER_SEC)),
@@ -271,11 +438,15 @@ static void jay_init(void) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.50 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
                        jay_installHooks();
+                       jay_installBgmButton();
                        jay_restoreOnce();
                    });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6.00 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
                        jay_installHooks();
+                       jay_installBgmButton();
                        jay_restoreOnce();
                    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ jay_installBgmButton(); });
 }
